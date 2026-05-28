@@ -1,0 +1,199 @@
+name: Snowflake Infrastructure CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'projects/**'
+      - 'modules/**'
+  push:
+    branches: [main]
+    paths:
+      - 'projects/**'
+      - 'modules/**'
+
+env:
+  TF_VERSION: "1.7.5"
+  SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+  SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+  TF_VAR_snowflake_account: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+  TF_VAR_snowflake_user: ${{ secrets.SNOWFLAKE_USER }}
+  TF_VAR_snowflake_private_key: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+  TF_VAR_password_salt: ${{ secrets.PASSWORD_SALT }}
+  GOOGLE_CREDENTIALS: ${{ secrets.GCP_SA_KEY }}
+
+jobs:
+  # =========================================================================
+  # Detect which projects changed
+  # =========================================================================
+  detect-changes:
+    name: Detect Changed Projects
+    runs-on: ubuntu-latest
+    outputs:
+      projects: ${{ steps.changes.outputs.projects }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed projects
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" == "push" ]; then
+            CHANGED_FILES=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }})
+          else
+            CHANGED_FILES=$(git diff --name-only origin/main...HEAD)
+          fi
+
+          # Find unique project directories that changed
+          PROJECTS=$(echo "$CHANGED_FILES" | grep -E "^(projects/|modules/)" | while read -r file; do
+            if [[ "$file" == projects/* ]]; then
+              echo "$file" | cut -d'/' -f2
+            elif [[ "$file" == modules/* ]]; then
+              # If modules changed, all projects need to be planned
+              ls projects/ 2>/dev/null
+            fi
+          done | sort -u | jq -R -s -c 'split("\n") | map(select(length > 0))')
+
+          # If no specific projects detected, check all
+          if [ "$PROJECTS" == "[]" ] || [ -z "$PROJECTS" ]; then
+            PROJECTS=$(ls projects/ 2>/dev/null | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          fi
+
+          echo "projects=$PROJECTS" >> $GITHUB_OUTPUT
+          echo "Changed projects: $PROJECTS"
+
+  # =========================================================================
+  # Terraform Plan (on PR)
+  # =========================================================================
+  terraform-plan:
+    name: "Plan: ${{ matrix.project }}"
+    needs: detect-changes
+    if: github.event_name == 'pull_request' && needs.detect-changes.outputs.projects != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJson(needs.detect-changes.outputs.projects) }}
+        environment: [dev]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Snowflake Private Key
+        run: |
+          mkdir -p /tmp/snowflake
+          echo "${{ secrets.SNOWFLAKE_PRIVATE_KEY }}" > /tmp/snowflake/rsa_key.p8
+          chmod 600 /tmp/snowflake/rsa_key.p8
+
+      - name: Terraform Init
+        working-directory: projects/${{ matrix.project }}
+        run: terraform init
+        env:
+          TF_VAR_snowflake_private_key_path: /tmp/snowflake/rsa_key.p8
+
+      - name: Terraform Validate
+        working-directory: projects/${{ matrix.project }}
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: projects/${{ matrix.project }}
+        run: |
+          terraform plan \
+            -var="environment=${{ matrix.environment }}" \
+            -var="snowflake_private_key_path=/tmp/snowflake/rsa_key.p8" \
+            -no-color \
+            -out=tfplan 2>&1 | tee plan_output.txt
+
+          # Save plan output for PR comment
+          echo "plan_output<<EOF" >> $GITHUB_OUTPUT
+          cat plan_output.txt >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+        env:
+          TF_VAR_password_salt: ${{ secrets.PASSWORD_SALT }}
+
+      - name: Comment Plan on PR
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        with:
+          script: |
+            const output = `### Terraform Plan: \`${{ matrix.project }}\` (${{ matrix.environment }})
+
+            \`\`\`
+            ${{ steps.plan.outputs.plan_output }}
+            \`\`\`
+
+            *Pushed by: @${{ github.actor }}, Action: \`${{ github.event_name }}\`*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output.substring(0, 65536)
+            });
+
+      - name: Cleanup
+        if: always()
+        run: rm -rf /tmp/snowflake
+
+  # =========================================================================
+  # Terraform Apply (on merge to main)
+  # =========================================================================
+  terraform-apply:
+    name: "Apply: ${{ matrix.project }}"
+    needs: detect-changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.detect-changes.outputs.projects != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        project: ${{ fromJson(needs.detect-changes.outputs.projects) }}
+        environment: [dev]
+    environment: ${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Snowflake Private Key
+        run: |
+          mkdir -p /tmp/snowflake
+          echo "${{ secrets.SNOWFLAKE_PRIVATE_KEY }}" > /tmp/snowflake/rsa_key.p8
+          chmod 600 /tmp/snowflake/rsa_key.p8
+
+      - name: Terraform Init
+        working-directory: projects/${{ matrix.project }}
+        run: terraform init
+
+      - name: Terraform Apply
+        working-directory: projects/${{ matrix.project }}
+        run: |
+          terraform apply \
+            -var="environment=${{ matrix.environment }}" \
+            -var="snowflake_private_key_path=/tmp/snowflake/rsa_key.p8" \
+            -auto-approve
+        env:
+          TF_VAR_password_salt: ${{ secrets.PASSWORD_SALT }}
+
+      - name: Cleanup
+        if: always()
+        run: rm -rf /tmp/snowflake

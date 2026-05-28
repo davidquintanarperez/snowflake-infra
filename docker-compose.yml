@@ -1,0 +1,23 @@
+version: "3.8"
+
+services:
+  snowflake-infra:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: snowflake-infra
+    volumes:
+      - .:/workspace
+      - ${GOOGLE_APPLICATION_CREDENTIALS_PATH:-./credentials}:/credentials:ro
+    environment:
+      - GOOGLE_APPLICATION_CREDENTIALS=/credentials/service-account.json
+      - SNOWFLAKE_ACCOUNT=${SNOWFLAKE_ACCOUNT}
+      - SNOWFLAKE_USER=${SNOWFLAKE_USER}
+      - SNOWFLAKE_PRIVATE_KEY_PATH=${SNOWFLAKE_PRIVATE_KEY_PATH}
+      - SNOWFLAKE_REGION=${SNOWFLAKE_REGION}
+      - PASSWORD_SALT=${PASSWORD_SALT}
+      - TF_VAR_environment=${TF_VAR_environment:-dev}
+      - GOOGLE_DRIVE_SPREADSHEET_ID=${GOOGLE_DRIVE_SPREADSHEET_ID}
+    working_dir: /workspace
+    stdin_open: true
+    tty: true

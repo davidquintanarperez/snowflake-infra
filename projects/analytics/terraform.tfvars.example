@@ -1,0 +1,5 @@
+# Copy this file to terraform.tfvars and fill in values
+snowflake_account          = "your_org-your_account"
+snowflake_user             = "TERRAFORM_ADMIN"
+snowflake_private_key_path = "../../credentials/snowflake_rsa_key.p8"
+environment                = "dev"
